@@ -2,7 +2,6 @@ using System;
 using System.Formats.Tar;
 using System.IO;
 using System.IO.Compression;
-using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -29,7 +28,8 @@ public sealed class FileOperationsUtil(HttpClient httpClient, IConfiguration con
 
         using HttpResponseMessage response = await httpClient.SendAsync(request, cancellationToken);
         response.EnsureSuccessStatusCode();
-        using JsonDocument release = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        await using Stream metadata = await response.Content.ReadAsStreamAsync(cancellationToken);
+        using JsonDocument release = await JsonDocument.ParseAsync(metadata, cancellationToken: cancellationToken);
         string tag = release.RootElement.GetProperty("tag_name").GetString()!;
         string releaseUrl = release.RootElement.GetProperty("html_url").GetString()!;
         string license = await httpClient.GetStringAsync(
@@ -45,12 +45,7 @@ public sealed class FileOperationsUtil(HttpClient httpClient, IConfiguration con
     private async Task Prepare(JsonElement release, string tag, string releaseUrl, string license, string rid, string assetName,
         string executableName, string outputDirectory, CancellationToken cancellationToken)
     {
-        JsonElement[] matches = release.GetProperty("assets").EnumerateArray()
-            .Where(asset => asset.GetProperty("name").GetString() == assetName).ToArray();
-        if (matches.Length != 1)
-            throw new FileNotFoundException($"Release {tag} must contain exactly one '{assetName}' asset.");
-
-        JsonElement asset = matches[0];
+        JsonElement asset = FindAsset(release, assetName, tag);
         string assetUrl = asset.GetProperty("browser_download_url").GetString()!;
         byte[] archive = await httpClient.GetByteArrayAsync(assetUrl, cancellationToken);
         string sha256 = Convert.ToHexStringLower(SHA256.HashData(archive));
@@ -65,10 +60,20 @@ public sealed class FileOperationsUtil(HttpClient httpClient, IConfiguration con
         if (assetName.EndsWith(".zip", StringComparison.Ordinal))
         {
             using var zip = new ZipArchive(archiveStream, ZipArchiveMode.Read);
-            ZipArchiveEntry[] entries = zip.Entries.Where(entry => entry.Name == executableName).ToArray();
-            if (entries.Length != 1)
+            ZipArchiveEntry? executable = null;
+            foreach (ZipArchiveEntry entry in zip.Entries)
+            {
+                if (entry.Name != executableName)
+                    continue;
+                if (executable is not null)
+                    throw new InvalidDataException($"Expected one {executableName} in {assetName}.");
+                executable = entry;
+            }
+
+            if (executable is null)
                 throw new InvalidDataException($"Expected one {executableName} in {assetName}.");
-            await using Stream source = entries[0].Open();
+
+            await using Stream source = executable.Open();
             await using FileStream target = File.Create(executablePath);
             await source.CopyToAsync(target, cancellationToken);
         }
@@ -101,5 +106,23 @@ public sealed class FileOperationsUtil(HttpClient httpClient, IConfiguration con
         await File.WriteAllTextAsync(Path.Combine(destination, "SOURCE.txt"),
             $"Release: {releaseUrl}\nVersion: {tag}\nAsset: {assetUrl}\nSHA256: {sha256}\n", cancellationToken);
         logger.LogInformation("Prepared VTracer {Tag} for {RuntimeIdentifier} at {Destination}", tag, rid, destination);
+    }
+
+    private static JsonElement FindAsset(JsonElement release, string assetName, string tag)
+    {
+        JsonElement match = default;
+        foreach (JsonElement asset in release.GetProperty("assets"u8).EnumerateArray())
+        {
+            if (!asset.GetProperty("name"u8).ValueEquals(assetName))
+                continue;
+
+            if (match.ValueKind != JsonValueKind.Undefined)
+                throw new FileNotFoundException($"Release {tag} must contain exactly one '{assetName}' asset.");
+            match = asset;
+        }
+
+        if (match.ValueKind == JsonValueKind.Undefined)
+            throw new FileNotFoundException($"Release {tag} must contain exactly one '{assetName}' asset.");
+        return match;
     }
 }
