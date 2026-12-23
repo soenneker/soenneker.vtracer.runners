@@ -1,3 +1,4 @@
+using Soenneker.Utils.File.Abstract;
 using System;
 using System.Formats.Tar;
 using System.IO;
@@ -14,7 +15,8 @@ using Soenneker.Vtracer.Runners.Utils.Abstract;
 
 namespace Soenneker.Vtracer.Runners.Utils;
 
-public sealed class FileOperationsUtil(HttpClient httpClient, IConfiguration configuration, ILogger<FileOperationsUtil> logger) : IFileOperationsUtil
+public sealed class FileOperationsUtil(HttpClient httpClient, IConfiguration configuration, ILogger<FileOperationsUtil> logger,
+    IFileUtil fileUtil) : IFileOperationsUtil
 {
     private const string Repository = "visioncortex/vtracer";
 
@@ -54,7 +56,7 @@ public sealed class FileOperationsUtil(HttpClient httpClient, IConfiguration con
             throw new InvalidDataException($"Checksum mismatch for {assetName}.");
 
         string destination = Path.Combine(outputDirectory, rid, "vtracer");
-        Directory.CreateDirectory(destination);
+        await fileUtil.CreateDirectory(destination, cancellationToken: cancellationToken);
         string executablePath = Path.Combine(destination, executableName);
         using var archiveStream = new MemoryStream(archive, writable: false);
         if (assetName.EndsWith(".zip", StringComparison.Ordinal))
@@ -74,7 +76,7 @@ public sealed class FileOperationsUtil(HttpClient httpClient, IConfiguration con
                 throw new InvalidDataException($"Expected one {executableName} in {assetName}.");
 
             await using Stream source = executable.Open();
-            await using FileStream target = File.Create(executablePath);
+            await using FileStream target = fileUtil.OpenWrite(executablePath);
             await source.CopyToAsync(target, cancellationToken);
         }
         else
@@ -88,7 +90,7 @@ public sealed class FileOperationsUtil(HttpClient httpClient, IConfiguration con
                     continue;
                 if (found || entry.EntryType is not (TarEntryType.RegularFile or TarEntryType.V7RegularFile) || entry.DataStream is null)
                     throw new InvalidDataException($"Expected one regular {executableName} file in {assetName}.");
-                await using FileStream target = File.Create(executablePath);
+                await using FileStream target = fileUtil.OpenWrite(executablePath);
                 await entry.DataStream.CopyToAsync(target, cancellationToken);
                 found = true;
             }
@@ -102,9 +104,9 @@ public sealed class FileOperationsUtil(HttpClient httpClient, IConfiguration con
             File.SetUnixFileMode(executablePath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
                 UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
 
-        await File.WriteAllTextAsync(Path.Combine(destination, "LICENSE.vtracer"), license, cancellationToken);
-        await File.WriteAllTextAsync(Path.Combine(destination, "SOURCE.txt"),
-            $"Release: {releaseUrl}\nVersion: {tag}\nAsset: {assetUrl}\nSHA256: {sha256}\n", cancellationToken);
+        await fileUtil.Write(Path.Combine(destination, "LICENSE.vtracer"), license, cancellationToken: cancellationToken);
+        await fileUtil.Write(Path.Combine(destination, "SOURCE.txt"),
+            $"Release: {releaseUrl}\nVersion: {tag}\nAsset: {assetUrl}\nSHA256: {sha256}\n", cancellationToken: cancellationToken);
         logger.LogInformation("Prepared VTracer {Tag} for {RuntimeIdentifier} at {Destination}", tag, rid, destination);
     }
 

@@ -1,3 +1,5 @@
+using Soenneker.Utils.Directory.Abstract;
+using Soenneker.Utils.File.Abstract;
 using System;
 using System.IO;
 using System.Threading;
@@ -11,23 +13,24 @@ using Soenneker.Vtracer.Runners.Utils.Abstract;
 namespace Soenneker.Vtracer.Runners;
 
 public sealed class ConsoleHostedService(IFileOperationsUtil files, IRunnersManager runners, IConfiguration configuration,
-    IHostApplicationLifetime lifetime, ILogger<ConsoleHostedService> logger) : BackgroundService
+    IHostApplicationLifetime lifetime, ILogger<ConsoleHostedService> logger,
+    IFileUtil fileUtil, IDirectoryUtil directoryUtil) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        string stage = Directory.CreateTempSubdirectory("vtracer-").FullName;
+        string stage = await directoryUtil.CreateTempDirectory(stoppingToken);
         try
         {
             await files.Process(stage, stoppingToken);
             string? output = configuration["Runner:OutputDirectory"];
             if (!string.IsNullOrWhiteSpace(output))
             {
-                foreach (string file in Directory.EnumerateFiles(stage, "*", SearchOption.AllDirectories))
+                foreach (string file in await directoryUtil.GetFilesByExtension(stage, "", true, stoppingToken))
                 {
                     stoppingToken.ThrowIfCancellationRequested();
                     string destination = Path.Combine(Path.GetFullPath(output), Path.GetRelativePath(stage, file));
-                    Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-                    File.Copy(file, destination, overwrite: true);
+                    await directoryUtil.Create(Path.GetDirectoryName(destination)!, cancellationToken: stoppingToken);
+                    await fileUtil.Copy(file, destination, cancellationToken: stoppingToken);
                 }
                 logger.LogInformation("Saved both VTracer distributions to {OutputDirectory}", Path.GetFullPath(output));
             }
@@ -49,7 +52,7 @@ public sealed class ConsoleHostedService(IFileOperationsUtil files, IRunnersMana
         }
         finally
         {
-            try { Directory.Delete(stage, recursive: true); }
+            try { await directoryUtil.Delete(stage); }
             finally { lifetime.StopApplication(); }
         }
     }
